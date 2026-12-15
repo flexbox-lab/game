@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Neon Drift Adventure</title>
+<script src="https://sdk.crazygames.com/crazygames-sdk-v3.js"></script>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#090018}
+canvas{display:block;width:100%;height:100%;touch-action:none;user-select:none;-webkit-user-select:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+const cv = document.getElementById('c'), g = cv.getContext('2d');
+const rnd = (a, b) => a + Math.random() * (b - a);
+let W, H, U, FW, FL, state = 'menu', p, blocks = [], stars = [], bits = [], pops = [];
+let score = 0, time = 0, combo = 0, comboT = 0, spawn = 0, starIn = 2, shake = 0, overAt = 0;
+let best = 0, muted = false, sdk = null, siteMute = false, tx = null;
+const keys = {};
+/* ---- Adventure: five worlds, each adds a new danger ---- */
+const WORLDS = [
+  { name: 'Neon City',     hue: 250, secs: 25, tip: 'Collect stars and power-ups' },
+  { name: 'Crystal Caves', hue: 180, secs: 30, tip: 'Purple blocks slide sideways' },
+  { name: 'Lava Valley',   hue: 10,  secs: 30, tip: 'Watch out for fast meteors' },
+  { name: 'Storm Sky',     hue: 215, secs: 35, tip: 'Leave the flashing lane before lightning' },
+  { name: "Block King's Castle", hue: 290, secs: 40, tip: 'Survive the King!' }
+];
+const POWERS = { shield: ['🛡️', 'SHIELD'], magnet: ['🧲', 'MAGNET'], slow: ['⏳', 'SLOW TIME'], heart: ['❤️', '+1 LIFE'] };
+let level = 0, left = 0, lives = 3, safe = 0, banner = 0, shield = false, magnet = 0, slow = 0;
+let items = [], bolts = [], itemIn = 6, boltIn = 3, meteorIn = 2, bossX = 0;
+try { best = +localStorage.getItem('ndd_best') || 0; } catch (e) {}
+
+/* ---- CrazyGames SDK ---- */
+(async () => {
+  try {
+    const s = window.CrazyGames.SDK;
+    await s.init();
+    if (s.environment === 'disabled') return;
+    sdk = s;
+    siteMute = !!s.game.settings.muteAudio;
+    s.game.addSettingsChangeListener(v => { siteMute = !!v.muteAudio; volume(); });
+    volume();
+    if (state === 'play') report('gameplayStart');
+  } catch (e) {}
+})();
+function report(n) { try { sdk && sdk.game[n](); } catch (e) {} }
+
+/* ---- Audio: original music and effects made in code, no audio files ---- */
+let ac, master, music, step = 0, nextNote = 0;
+function audio() {
+  if (!ac) {
+    const A = window.AudioContext || window.webkitAudioContext;
+    if (!A) return;
+    ac = new A();
+    master = ac.createGain(); master.connect(ac.destination);
+    music = ac.createGain(); music.gain.value = 0.5; music.connect(master);
+    nextNote = ac.currentTime;
+    setInterval(schedule, 50);
+    volume();
+  }
+  if (ac.state === 'suspended' && state !== 'paused') ac.resume();
+}
+function volume() { if (master) master.gain.value = muted || siteMute ? 0 : 0.6; }
+function tone(freq, t, len, type, vol, out, endFreq) {
+  const o = ac.createOscillator(), v = ac.createGain();
+  o.type = type;
+  o.frequency.setValueAtTime(freq, t);
+  if (endFreq) o.frequency.exponentialRampToValueAtTime(endFreq, t + len);
+  v.gain.setValueAtTime(vol, t);
+  v.gain.exponentialRampToValueAtTime(0.001, t + len);
+  o.connect(v); v.connect(out || master);
+  o.start(t); o.stop(t + len);
+}
+const hz = n => 440 * Math.pow(2, (n - 69) / 12);
+const roots = [45, 41, 48, 43];                      // A minor, F, C, G
+const arp = [[0,3,7,12], [0,4,7,12], [0,4,7,12], [0,4,7,12]];
+function schedule() {
+  if (ac.state !== 'running') return;
+  if (nextNote < ac.currentTime) nextNote = ac.currentTime;
+  while (nextNote < ac.currentTime + 0.2) {
+    const bar = Math.floor(step / 16) % 4, i = step % 16, r = roots[bar], t = nextNote;
+    if (i % 4 === 0) tone(140, t, 0.18, 'sine', 0.7, music, 40);                    // kick
+    if (i % 4 === 2) tone(7000, t, 0.03, 'square', 0.04, music);                    // hat
+    if (i % 2 === 0) tone(hz(r), t, 0.16, 'sawtooth', 0.12, music);                 // bass
+    tone(hz(r + 24 + arp[bar][(i * 3) % 4]), t, 0.11, 'square', 0.06, music);       // melody
+    nextNote += 60 / 128 / 4; step++;
+  }
+}
+function sfx(name) {
+  if (!ac) return;
+  const t = ac.currentTime;
+  if (name === 'star') { const k = Math.min(combo, 8); tone(hz(76 + k), t, 0.1, 'triangle', 0.4); tone(hz(83 + k), t + 0.07, 0.18, 'triangle', 0.4); }
+  if (name === 'start') [60, 64, 67, 72].forEach((n, i) => tone(hz(n), t + i * 0.07, 0.15, 'square', 0.2));
+  if (name === 'crash') { tone(220, t, 0.6, 'sawtooth', 0.6, master, 30); tone(90, t, 0.5, 'square', 0.4, master, 25); }
+}
+
+/* ---- Game ---- */
+function resize() {
+  const d = Math.min(devicePixelRatio || 1, 2), oldW = W;
+  W = innerWidth; H = innerHeight;
+  cv.width = W * d; cv.height = H * d; g.setTransform(d, 0, 0, d, 0, 0);
+  U = Math.min(W, H) / 600; FW = Math.min(W, H * 1.1); FL = (W - FW) / 2;
+  if (p) { p.x *= W / oldW; p.y = H - 75 * U; p.r = 18 * U; }
+}
+function reset() {
+  p = { x: W / 2, y: H - 75 * U, r: 18 * U, trail: [] };
+  blocks = []; stars = []; bits = []; pops = [];
+  score = combo = comboT = shake = 0; lives = 3; level = 0; tx = null;
+  enterWorld();
+}
+function enterWorld() {
+  blocks = []; stars = []; items = []; bolts = [];
+  time = 0; left = WORLDS[level].secs; banner = 2.8; safe = 1.5; shield = false; magnet = slow = 0;
+  spawn = 1.2; starIn = 1.5; itemIn = rnd(5, 8); boltIn = 3; meteorIn = 2; bossX = W / 2;
+}
+function retry() {                                   // continue from the world you reached
+  const l = level; reset(); level = l; enterWorld(); state = 'play'; audio(); sfx('start'); report('gameplayStart');
+}
+function hurt() {
+  if (safe > 0) return false;
+  safe = 1.5; shake = 14; combo = 0; sfx('crash'); burst(p.x, p.y, 25);
+  if (shield) { shield = false; return false; }
+  if (--lives <= 0) { die(); return true; }
+  return false;
+}
+function clearWorld() {
+  sfx('start'); burst(W / 2, H / 2, 90); report('gameplayStop');
+  score += 50 + lives * 10;
+  if (level === WORLDS.length - 1) { state = 'win'; overAt = performance.now(); save(); report('happytime'); }
+  else { state = 'clear'; overAt = performance.now(); save(); }
+}
+function save() { if (score > best) { best = score; try { localStorage.setItem('ndd_best', best); } catch (e) {} } }
+function nextWorld() { level++; lives = Math.min(3, lives + 1); enterWorld(); state = 'play'; audio(); report('gameplayStart'); }
+function start() { reset(); state = 'play'; audio(); sfx('start'); report('gameplayStart'); }
+function pause() { if (state !== 'play') return; state = 'paused'; ac && ac.suspend(); report('gameplayStop'); }
+function resume() { state = 'play'; audio(); report('gameplayStart'); }
+function die() {
+  state = 'over'; overAt = performance.now(); shake = 18; sfx('crash');
+  burst(p.x, p.y, 70);
+  save();
+  report('gameplayStop');
+}
+function burst(x, y, n, hue) {
+  while (n--) {
+    const a = rnd(0, 6.28), s = rnd(60, 320) * U;
+    bits.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: 0.8, hue: hue ?? rnd(0, 360) });
+  }
+}
+function update(dt) {
+  shake = Math.max(0, shake - 40 * dt);
+  bits.forEach(b => { b.x += b.vx * dt; b.y += b.vy * dt; b.life -= dt; });
+  bits = bits.filter(b => b.life > 0);
+  pops.forEach(o => { o.y -= 60 * U * dt; o.life -= dt; });
+  pops = pops.filter(o => o.life > 0);
+  if (state !== 'play') return;
+
+  time += dt; comboT -= dt; if (comboT <= 0) combo = 0;
+  safe -= dt; banner -= dt; magnet -= dt; slow -= dt;
+  if ((left -= dt) <= 0) return clearWorld();
+  const slowF = slow > 0 ? 0.55 : 1, et = dt * slowF;          // enemy time
+  const speed = (220 + level * 28 + time * 3) * (H / 600);
+  const dir = (keys.ArrowRight || keys.KeyD ? 1 : 0) - (keys.ArrowLeft || keys.KeyA ? 1 : 0);
+  if (dir) { tx = null; p.x += dir * 540 * U * dt; }
+  else if (tx !== null) p.x += (tx - p.x) * Math.min(1, dt * 14);
+  p.x = Math.max(FL + p.r, Math.min(FL + FW - p.r, p.x));
+  p.trail.push(p.x); if (p.trail.length > 14) p.trail.shift();
+
+  const boss = level === 4;
+  if (boss) bossX = W / 2 + Math.sin(time * 1.3) * (FW / 2 - 70 * U);
+  if ((spawn -= et) <= 0) {
+    const w = rnd(40, 110) * U;
+    const slide = (level === 1 || level === 4) && Math.random() < 0.4;
+    const x = boss && Math.random() < 0.6 ? bossX - w / 2 : FL + rnd(0, FW - w);
+    blocks.push({ x, y: -30 * U, w, h: 24 * U, v: speed * rnd(0.85, 1.15), vx: slide ? (Math.random() < 0.5 ? -1 : 1) * 140 * U : 0, hue: slide ? 280 : rnd(340, 370) });
+    spawn = Math.max(0.34, 0.8 - level * 0.08 - time * 0.003);
+  }
+  if ((level === 2 || boss) && (meteorIn -= et) <= 0) {
+    blocks.push({ x: FL + rnd(0, FW - 34 * U), y: -40 * U, w: 34 * U, h: 34 * U, v: speed * 1.7, vx: 0, hue: 25, meteor: true });
+    meteorIn = rnd(1.4, 2.4);
+  }
+  if ((level === 3 || boss) && (boltIn -= et) <= 0) {
+    bolts.push({ x: Math.max(FL, Math.min(FL + FW - 80 * U, p.x - 40 * U)), w: 80 * U, t: 0 });
+    boltIn = rnd(2.8, 4);
+  }
+  if ((starIn -= et) <= 0) {
+    stars.push({ x: FL + rnd(20 * U, FW - 20 * U), y: -20 * U, r: 15 * U, v: speed * 0.7 });
+    starIn = rnd(0.9, 1.8);
+  }
+  if ((itemIn -= dt) <= 0) {
+    const kinds = lives < 3 ? Object.keys(POWERS) : ['shield', 'magnet', 'slow'];
+    items.push({ x: FL + rnd(30 * U, FW - 30 * U), y: -30 * U, k: kinds[Math.floor(rnd(0, kinds.length))] });
+    itemIn = rnd(7, 11);
+  }
+  for (const b of blocks) {
+    b.y += b.v * et; b.x += b.vx * et;
+    if (b.x < FL || b.x + b.w > FL + FW) { b.vx *= -1; b.x = Math.max(FL, Math.min(FL + FW - b.w, b.x)); }
+    const cx = Math.max(b.x, Math.min(p.x, b.x + b.w)), cy = Math.max(b.y, Math.min(p.y, b.y + b.h));
+    if (Math.hypot(p.x - cx, p.y - cy) < p.r * 0.85) { b.got = true; if (hurt()) return; }
+    else if (!b.done && b.y > p.y + p.r) { b.done = true; score++; }
+  }
+  for (const z of bolts) {                                       // 1.1 s warning, then strike
+    z.t += et;
+    if (z.t > 1.1 && z.t < 1.4 && p.x + p.r * 0.5 > z.x && p.x - p.r * 0.5 < z.x + z.w && hurt()) return;
+  }
+  for (const s of stars) {
+    s.y += s.v * et;
+    if (magnet > 0) { s.x += (p.x - s.x) * Math.min(1, dt * 3); s.y += (p.y - s.y) * Math.min(1, dt * 3); }
+    if (Math.hypot(p.x - s.x, p.y - s.y) < p.r + s.r) {
+      s.got = true; combo++; comboT = 4;
+      const pts = 10 * Math.min(combo, 5); score += pts;
+      pops.push({ x: s.x, y: s.y, life: 0.9, t: '+' + pts + (combo > 1 ? '  x' + Math.min(combo, 5) : '') });
+      burst(s.x, s.y, 20, 48); sfx('star');
+    }
+  }
+  for (const it of items) {
+    it.y += 170 * (H / 600) * dt;
+    if (Math.hypot(p.x - it.x, p.y - it.y) < p.r + 22 * U) {
+      it.got = true; sfx('start');
+      if (it.k === 'shield') shield = true;
+      if (it.k === 'magnet') magnet = 7;
+      if (it.k === 'slow') slow = 5;
+      if (it.k === 'heart') lives = Math.min(3, lives + 1);
+      pops.push({ x: it.x, y: it.y, life: 1.2, t: POWERS[it.k][1] });
+    }
+  }
+  blocks = blocks.filter(b => !b.got && b.y < H + 40);
+  stars = stars.filter(s => !s.got && s.y < H + 40);
+  items = items.filter(s => !s.got && s.y < H + 40);
+  bolts = bolts.filter(z => z.t < 1.4);
+}
+
+/* ---- Drawing ---- */
+function text(s, x, y, size, color, align) {
+  g.font = '900 ' + size + 'px system-ui,Arial,sans-serif';
+  g.textAlign = align || 'center'; g.textBaseline = 'middle';
+  g.fillStyle = color || '#fff'; g.fillText(s, x, y);
+}
+function glow(c) { g.fillStyle = g.shadowColor = c; g.shadowBlur = 22; }
+function star(x, y, r, a) {
+  g.beginPath();
+  for (let i = 0; i < 10; i++) {
+    const q = a + i * Math.PI / 5, d = i % 2 ? r * 0.45 : r;
+    g.lineTo(x + Math.cos(q) * d, y + Math.sin(q) * d);
+  }
+  g.fill();
+}
+const btn = i => ({ x: FL + FW - (60 + i * 54) * U, y: 12 * U, s: 44 * U });
+function draw(now) {
+  const T = now / 1000, hue = WORLDS[level].hue + Math.sin(T) * 12;
+  g.save();
+  g.translate(rnd(-shake, shake), rnd(-shake, shake));
+  const bg = g.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, `hsl(${hue},80%,8%)`); bg.addColorStop(1, `hsl(${hue + 70},80%,18%)`);
+  g.fillStyle = bg; g.fillRect(-20, -20, W + 40, H + 40);
+  for (let i = 0; i < 70; i++) {                                   // moving space dust
+    g.fillStyle = `hsla(${i * 37},100%,75%,.5)`;
+    g.fillRect((i * 137.5) % W, (i * 89 + T * (40 + i % 5 * 30)) % H, 2, 4 + i % 5 * 3);
+  }
+  g.fillStyle = `hsl(${hue + 180},100%,60%)`;                      // side rails
+  g.fillRect(FL, 0, 3, H); g.fillRect(FL + FW - 3, 0, 3, H);
+
+  bolts.forEach(z => {
+    const hit = z.t > 1.1;
+    g.fillStyle = hit ? 'rgba(200,230,255,.8)' : `rgba(255,230,80,${0.12 + Math.abs(Math.sin(z.t * 9)) * 0.2})`;
+    g.fillRect(z.x, 0, z.w, H);
+    if (!hit) text('⚠️', z.x + z.w / 2, H * 0.3, 34 * U);
+  });
+  blocks.forEach(b => {
+    glow(`hsl(${b.hue},100%,62%)`);
+    if (b.meteor) { g.beginPath(); g.arc(b.x + b.w / 2, b.y + b.h / 2, b.w / 2, 0, 7); g.fill(); g.fillRect(b.x + b.w * 0.35, b.y - 30 * U, b.w * 0.3, 30 * U); }
+    else g.fillRect(b.x, b.y, b.w, b.h);
+  });
+  items.forEach(it => {
+    glow('#fff'); g.beginPath(); g.arc(it.x, it.y, 22 * U, 0, 7); g.fill(); g.shadowBlur = 0;
+    text(POWERS[it.k][0], it.x, it.y, 26 * U, '#000');
+  });
+  if (level === 4 && state !== 'menu') {                          // the Block King
+    glow('#c13cff'); g.fillRect(bossX - 55 * U, 112 * U, 110 * U, 46 * U); g.shadowBlur = 0;
+    text('👑', bossX, 104 * U, 36 * U); text('👀', bossX, 136 * U, 28 * U);
+  }
+  stars.forEach(s => { glow('#ffe14d'); star(s.x, s.y, s.r * (1 + Math.sin(T * 8) * 0.15), T * 3); });
+  if (state !== 'over' && !(safe > 0 && state === 'play' && Math.floor(T * 8) % 2)) {
+    g.shadowBlur = 0;
+    p.trail.forEach((x, i) => {
+      g.fillStyle = `hsla(${hue + i * 12 + 160},100%,60%,${i / 30})`;
+      g.beginPath(); g.arc(x, p.y + (p.trail.length - i) * 5 * U, p.r * i / 14, 0, 7); g.fill();
+    });
+    glow('#3ffff0'); g.beginPath(); g.arc(p.x, p.y, p.r, 0, 7); g.fill();
+    glow('#fff'); g.beginPath(); g.arc(p.x, p.y, p.r * 0.45, 0, 7); g.fill();
+  }
+  if (shield && state === 'play') { g.strokeStyle = '#8ff'; g.lineWidth = 3; g.beginPath(); g.arc(p.x, p.y, p.r * 1.6, 0, 7); g.stroke(); }
+  g.shadowBlur = 0;
+  bits.forEach(b => { g.fillStyle = `hsla(${b.hue},100%,65%,${b.life})`; g.fillRect(b.x, b.y, 6 * U, 6 * U); });
+  pops.forEach(o => text(o.t, o.x, o.y, 26 * U, '#ffe14d'));
+  g.restore();
+
+  if (state !== 'play') { g.fillStyle = 'rgba(8,0,22,.6)'; g.fillRect(0, 0, W, H); }
+  const cx = W / 2, cy = H / 2, pulse = 1 + Math.sin(T * 5) * 0.06;
+  const cta = s => { glow('#ff2fa0'); text(s, cx, cy + 100 * U, 30 * U * pulse, '#ffe14d'); g.shadowBlur = 0; };
+  const w = WORLDS[level];
+  if (state === 'play') {
+    text('Score ' + score, FL + 16 * U, 30 * U, 26 * U, '#fff', 'left');
+    text('❤️'.repeat(lives), FL + 16 * U, 64 * U, 22 * U, '#fff', 'left');
+    g.fillStyle = 'rgba(255,255,255,.2)'; g.fillRect(FL + 16 * U, H - 18 * U, FW - 32 * U, 6 * U);
+    g.fillStyle = '#ffe14d'; g.fillRect(FL + 16 * U, H - 18 * U, (FW - 32 * U) * (1 - left / w.secs), 6 * U);
+    if (slow > 0) text('⏳ ' + Math.ceil(slow), FL + 16 * U, 96 * U, 20 * U, '#fff', 'left');
+    if (magnet > 0) text('🧲 ' + Math.ceil(magnet), FL + 100 * U, 96 * U, 20 * U, '#fff', 'left');
+    if (banner > 0) {
+      text('WORLD ' + (level + 1) + ': ' + w.name, cx, H * 0.36, 32 * U, '#ffe14d');
+      text(w.tip, cx, H * 0.36 + 42 * U, 21 * U);
+    }
+  }
+  if (state === 'menu') {
+    glow(`hsl(${hue + 180},100%,60%)`);
+    text('NEON DRIFT', cx, cy - 130 * U, 66 * U * pulse);
+    text('ADVENTURE', cx, cy - 60 * U, 62 * U * pulse, '#3ffff0');
+    g.shadowBlur = 0;
+    text('Cross 5 worlds and defeat the Block King!', cx, cy + 15 * U, 22 * U);
+    text('Arrows / A D / mouse / touch', cx, cy + 50 * U, 18 * U, '#cbb8ff');
+    cta('TAP OR PRESS SPACE');
+  }
+  if (state === 'paused') { text('PAUSED', cx, cy - 30 * U, 50 * U); cta('TAP TO RESUME'); }
+  if (state === 'clear') {
+    text('WORLD ' + (level + 1) + ' COMPLETE!', cx, cy - 70 * U, 40 * U, '#3ffff0');
+    text('Score ' + score, cx, cy - 10 * U, 32 * U);
+    text('Next: ' + WORLDS[level + 1].name, cx, cy + 40 * U, 24 * U, '#cbb8ff');
+    cta('TAP TO CONTINUE');
+  }
+  if (state === 'win') {
+    text('👑 YOU WIN! 👑', cx, cy - 70 * U, 56 * U, '#ffe14d');
+    text('The Block King is defeated', cx, cy - 10 * U, 26 * U);
+    text('Score ' + score + '   Best ' + best, cx, cy + 40 * U, 26 * U, '#3ffff0');
+    cta('TAP FOR A NEW ADVENTURE');
+  }
+  if (state === 'over') {
+    text('GAME OVER', cx, cy - 90 * U, 56 * U, '#ff4d8d');
+    text('Score ' + score + '   Best ' + best, cx, cy - 20 * U, 28 * U);
+    text('You reached ' + w.name, cx, cy + 30 * U, 22 * U, '#3ffff0');
+    cta('TAP TO RETRY THIS WORLD');
+  }
+  const m = btn(state === 'play' ? 1 : 0);
+  text(muted || siteMute ? '🔇' : '🔊', m.x + m.s / 2, m.y + m.s / 2, 28 * U);
+  if (state === 'play') { const q = btn(0); text('⏸', q.x + q.s / 2, q.y + q.s / 2, 30 * U); }
+}
+
+/* ---- Input ---- */
+function action() {
+  if (state === 'menu') start();
+  else if (state === 'paused') resume();
+  else if (performance.now() - overAt < 600) return;
+  else if (state === 'over') retry();
+  else if (state === 'clear') nextWorld();
+  else if (state === 'win') start();
+}
+function mute() { muted = !muted; audio(); volume(); }
+const hit = (e, b) => e.clientX >= b.x && e.clientX <= b.x + b.s && e.clientY >= b.y && e.clientY <= b.y + b.s;
+addEventListener('keydown', e => {
+  if (e.code === 'Space' || e.code.startsWith('Arrow')) e.preventDefault();
+  keys[e.code] = true;
+  if (e.repeat) return;
+  if (e.code === 'Space' || e.code === 'Enter') action();
+  if (e.code === 'KeyM') mute();
+  if (e.code === 'KeyP') state === 'play' ? pause() : state === 'paused' && resume();
+});
+addEventListener('keyup', e => keys[e.code] = false);
+cv.addEventListener('pointerdown', e => {
+  e.preventDefault(); window.focus();
+  if (hit(e, btn(state === 'play' ? 1 : 0))) return mute();
+  if (state !== 'play') return action();
+  if (hit(e, btn(0))) return pause();
+  audio(); tx = e.clientX;
+});
+cv.addEventListener('pointerup', () => ac && state !== 'paused' && ac.resume());
+cv.addEventListener('pointermove', e => { if (state === 'play') tx = e.clientX; });
+addEventListener('contextmenu', e => e.preventDefault());
+addEventListener('wheel', e => e.preventDefault(), { passive: false });
+addEventListener('blur', () => { for (const k in keys) keys[k] = false; pause(); });
+document.addEventListener('visibilitychange', () => document.hidden && pause());
+addEventListener('resize', resize);
+
+let last = performance.now();
+resize(); reset();
+requestAnimationFrame(function loop(now) {
+  const dt = Math.max(0, Math.min((now - last) / 1000, 0.05)); last = now;
+  if (state !== 'paused') update(dt);
+  draw(now);
+  requestAnimationFrame(loop);
+});
+</script>
+</body>
+</html>
